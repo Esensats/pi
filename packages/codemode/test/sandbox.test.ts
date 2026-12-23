@@ -298,6 +298,94 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 			const result = await sandbox.execute("return 10n");
 			expect(result).toMatchObject({ ok: false, error: { kind: "script", name: "TypeError" } });
 		});
+
+		// #10650
+		it("preserves nested tool errors in text(), console output, and return values", async () => {
+			const sandbox = createSandbox([
+				{ name: "ok", execute: () => 1 },
+				{
+					name: "fail",
+					execute: () => {
+						throw new Error("tool exploded");
+					},
+				},
+			]);
+			const result = await sandbox.execute(`
+				const results = await Promise.allSettled([tools.ok(), tools.fail()]);
+				text(results);
+				console.log({ results });
+				return results;
+			`);
+			const rejected = { status: "rejected", reason: { name: "Error", message: "tool exploded" } };
+			const settled = [{ status: "fulfilled", value: 1 }, rejected];
+			expect(result).toMatchObject({ ok: true, value: settled });
+			expect(result.output).toEqual([
+				{ type: "text", text: JSON.stringify(settled) },
+				{ type: "text", text: JSON.stringify({ results: settled }), console: true },
+			]);
+		});
+
+		// #10650
+		it("serializes nested Error causes, AggregateError errors, and own properties without stacks", async () => {
+			const sandbox = createSandbox();
+			const result = await sandbox.execute(`
+				const inner = new Error("inner");
+				inner.code = "E_INNER";
+				const outer = new Error("outer", { cause: inner });
+				outer.attempt = 2;
+				const aggregate = new AggregateError([inner], "all failed");
+				text(outer);
+				return { outer, aggregate, repeated: [inner, inner] };
+			`);
+			const inner = { name: "Error", message: "inner", code: "E_INNER" };
+			const outer = { name: "Error", message: "outer", attempt: 2, cause: inner };
+			expect(result.ok).toBe(true);
+			if (!result.ok) return;
+			expect(result.value).toEqual({
+				outer,
+				aggregate: { name: "AggregateError", message: "all failed", errors: [inner] },
+				repeated: [inner, inner],
+			});
+			expect(result.output).toHaveLength(1);
+			const printed = result.output[0];
+			expect(printed.type).toBe("text");
+			if (printed.type !== "text") return;
+			expect(JSON.parse(printed.text)).toEqual(outer);
+		});
+
+		// #10650
+		it("rejects self-referencing nested Errors as circular output", async () => {
+			const sandbox = createSandbox();
+			const result = await sandbox.execute('const error = new Error("loop"); error.self = error; return { error };');
+			expect(result).toMatchObject({ ok: false, error: { kind: "script", name: "TypeError" } });
+			expect(result.ok ? "" : result.error.message).toMatch(/circular/i);
+		});
+
+		// #10650
+		it("keeps plain JSON semantics for Errors in tool arguments and store values", async () => {
+			const seen: unknown[] = [];
+			const sandbox = createSandbox([
+				{
+					name: "echo",
+					execute: (args) => {
+						seen.push(args);
+						return args;
+					},
+				},
+			]);
+			const result = await sandbox.execute(`
+				const error = new Error("plain json only");
+				const echoed = await tools.echo({ error, value: [1, "x"] });
+				store("kept", { error, value: 2 });
+				return { echoed, loaded: load("kept") };
+			`);
+			expect(seen).toEqual([{ error: {}, value: [1, "x"] }]);
+			expect(result).toMatchObject({
+				ok: true,
+				value: { echoed: { error: {}, value: [1, "x"] }, loaded: { error: {}, value: 2 } },
+				storeWrites: { set: { kept: { error: {}, value: 2 } }, delete: [] },
+			});
+		});
 	});
 
 	describe("tools", () => {

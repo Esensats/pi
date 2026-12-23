@@ -167,6 +167,27 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 		return value === undefined ? undefined : stringify(value);
 	}
 
+	// JSON.stringify turns an Error into {} because name, message, cause, and errors are not own
+	// enumerable properties. One wrapper per Error keeps JSON's circular-structure check working
+	// for an Error that references itself.
+	function serializeOutput(value) {
+		if (value === undefined) return undefined;
+		const wrappers = new Map();
+		return stringify(value, (_key, item) => {
+			if (!(item instanceof ErrorCtor)) return item;
+			let wrapper = wrappers.get(item);
+			if (wrapper === undefined) {
+				wrapper = { ...item, name: String(item.name), message: String(item.message) };
+				const cause = item.cause;
+				if (cause !== undefined) wrapper.cause = cause;
+				const errors = item.errors;
+				if (Array.isArray(errors)) wrapper.errors = errors;
+				wrappers.set(item, wrapper);
+			}
+			return wrapper;
+		});
+	}
+
 	// QuickJS stacks list frames only. Prefix "Name: message" like V8 so the
 	// text reads the same as a Node error, and drop this prelude's frames.
 	// A script that declares a global's name (const api = await api(...)) hides the global from its first line, and
@@ -194,7 +215,7 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 		// JSON.stringify turns NaN and Infinity into "null".
 		if (typeof value === "number") return String(value);
 		try {
-			const json = stringify(value);
+			const json = serializeOutput(value);
 			return json === undefined ? String(value) : json;
 		} catch {
 			return String(value);
@@ -459,7 +480,7 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 		if (value === undefined || value === null || typeof value !== "object" && typeof value !== "function") {
 			return String(value);
 		}
-		const json = stringify(value);
+		const json = serializeOutput(value);
 		return json === undefined ? String(value) : json;
 	}
 
@@ -594,7 +615,7 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 				(value) => {
 					let json;
 					try {
-						json = serialize(value);
+						json = serializeOutput(value);
 					} catch (error) {
 						done(false, describeError(error));
 						return;
